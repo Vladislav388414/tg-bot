@@ -1,0 +1,371 @@
+import telebot
+from telebot import types
+import sqlite3
+import threading
+import time
+import requests
+from datetime import datetime
+import dateutil.parser
+
+BOT_TOKEN = "8007784170:AAHVQRqhUnesdzgLP9LEzUXbsEiqLF_OJuk"
+PANDASCORE_TOKEN = "X6t0T6q8-fomVfW_zlPUvb9dF4BAQ5pR4oNP9V8kuoJY2RqCEek"
+ADMIN_ID = 123456789
+
+DB_NAME = 'esports.db'
+bot = telebot.TeleBot(BOT_TOKEN)
+
+def get_connection():
+    conn = sqlite3.connect(DB_NAME, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            name TEXT,
+            favorite_team TEXT DEFAULT NULL
+        )
+        ''')
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS bets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            match_id INTEGER,
+            team_name TEXT,
+            status TEXT DEFAULT 'active' 
+        )
+        ''')
+        conn.commit()
+
+init_db()
+
+def get_user(user_id):
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
+        return cursor.fetchone()
+
+def register_user(user_id, name):
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("INSERT OR IGNORE INTO users (user_id, name) VALUES (?, ?)", (user_id, name))
+        conn.commit()
+
+def set_favorite_team(user_id, team_name):
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("UPDATE users SET favorite_team = ? WHERE user_id = ?", (team_name, user_id))
+        conn.commit()
+
+def add_bet(user_id, match_id, team):
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("INSERT INTO bets (user_id, match_id, team_name) VALUES (?, ?, ?)",
+                       (user_id, match_id, team))
+        conn.commit()
+
+def check_bet_exists(user_id, match_id):
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM bets WHERE user_id = ? AND match_id = ?", (user_id, match_id))
+        return cursor.fetchone()
+
+def get_active_bets(user_id):
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM bets WHERE user_id = ? AND status = 'active'", (user_id,))
+        return cursor.fetchall()
+
+def delete_bet(bet_id, user_id):
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM bets WHERE id = ? AND user_id = ?", (bet_id, user_id))
+        conn.commit()
+
+def count_user_wins(user_id):
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT COUNT(*) FROM bets WHERE user_id = ? AND status = 'won'", (user_id,))
+        return cursor.fetchone()[0]
+
+def get_rank(wins):
+    if wins >= 100: return "?? S1mple"
+    if wins >= 50: return "?? Global Elite"
+    if wins >= 10: return "? Калаш"
+    return "?? Сильвер"
+
+def get_matches_from_api(game_slug):
+    url = f"https://api.pandascore.co/{game_slug}/matches/upcoming"
+    headers = {"Authorization": f"Bearer {PANDASCORE_TOKEN}"}
+    params = {"sort": "begin_at", "page[size]": 50}
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=10)
+        if response.status_code != 200: return []
+
+        data = response.json()
+        matches = []
+        for item in data:
+            if len(item['opponents']) < 2: continue
+
+            team1 = item['opponents'][0]['opponent']['name']
+            team2 = item['opponents'][1]['opponent']['name']
+            stream_url = item.get('official_stream_url')
+
+            try:
+                dt = dateutil.parser.parse(item['begin_at'])
+                match_time = dt.strftime("%d.%m %H:%M")
+            except:
+                match_time = "Скоро"
+
+            is_live = item['status'] == 'running'
+
+            matches.append({
+                "id": item['id'],
+                "game": game_slug,
+                "team1": team1,
+                "team2": team2,
+                "time": match_time,
+                "is_live": is_live,
+                "stream_url": stream_url
+            })
+        return matches
+    except Exception as e:
+        print(f"Ошибка API: {e}")
+        return []
+
+def alert_system():
+    notified_matches = set()
+    print("?? Система алертов запущена...")
+
+    while True:
+        try:
+            for game in ['lol', 'csgo', 'dota2']:
+                matches = get_matches_from_api(game)
+                for match in matches:
+                    if match['is_live'] and match['id'] not in notified_matches:
+                        with get_connection() as conn:
+                            cursor = conn.cursor()
+                            cursor.execute("SELECT user_id, favorite_team FROM users")
+                            users = cursor.fetchall()
+
+                        markup = None
+                        if match['stream_url']:
+                            markup = types.InlineKeyboardMarkup()
+                            markup.add(types.InlineKeyboardButton("?? Смотреть трансляцию", url=match['stream_url']))
+
+                        for user in users:
+                            fav_team = user['favorite_team']
+                            is_fav_match = False
+                            if fav_team and fav_team.lower() in [match['team1'].lower(), match['team2'].lower()]:
+                                is_fav_match = True
+
+                            prefix = "?? ТВОЯ КОМАНДА ИГРАЕТ!\n" if is_fav_match else ""
+                            text = f"{prefix}?? **LIVE: {match['game'].upper()}**\n?? {match['team1']} vs {match['team2']} начался!"
+
+                            try:
+                                bot.send_message(user['user_id'], text, parse_mode="Markdown", reply_markup=markup)
+                            except:
+                                pass
+
+                        notified_matches.add(match['id'])
+            time.sleep(60)
+        except:
+            time.sleep(60)
+
+threading.Thread(target=alert_system, daemon=True).start()
+
+@bot.message_handler(commands=['start'])
+def start(message):
+    print(f"?? ТВОЙ ID: {message.chat.id}")
+    register_user(message.chat.id, message.from_user.first_name)
+
+    bot.send_message(message.chat.id,
+                     f"Привет, {message.from_user.first_name}!\nДобро пожаловать в EsportsPulse.\nТут ранги, пикемы и твои любимые команды!")
+
+    markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    markup.add("?? Матчи", "?? Профиль")
+    markup.add("?? Мои пикемы", "?? Моя команда")
+    bot.send_message(message.chat.id, "Меню:", reply_markup=markup)
+
+@bot.message_handler(func=lambda m: m.text == "?? Матчи")
+def show_games(message):
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("?? CS2", callback_data="game_csgo"),
+               types.InlineKeyboardButton("???>? Dota 2", callback_data="game_dota2"),
+               types.InlineKeyboardButton("?? LoL", callback_data="game_lol"))
+    bot.send_message(message.chat.id, "Выберите игру:", reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('game_'))
+def show_matches_handler(call):
+    game = call.data.split('_')[1]
+    bot.answer_callback_query(call.id, "Загружаю...")
+
+    matches = get_matches_from_api(game)
+    if not matches: return bot.send_message(call.message.chat.id, "Матчей нет.")
+
+    user_id = call.message.chat.id
+
+    for match in matches[:10]:
+        markup = types.InlineKeyboardMarkup()
+
+        existing_bet = check_bet_exists(user_id, match['id'])
+        if existing_bet:
+            markup.add(types.InlineKeyboardButton(f"? Выбрано: {existing_bet['team_name']}", callback_data="ignore"))
+        else:
+            markup.row(
+                types.InlineKeyboardButton(f"{match['team1']}", callback_data=f"bet_{match['id']}_{match['team1']}"),
+                types.InlineKeyboardButton(f"{match['team2']}", callback_data=f"bet_{match['id']}_{match['team2']}")
+            )
+
+        extra_buttons = []
+        if match['stream_url']:
+            extra_buttons.append(types.InlineKeyboardButton("?? Стрим", url=match['stream_url']))
+
+        extra_buttons.append(
+            types.InlineKeyboardButton("?? H2H", callback_data=f"stats_{match['team1']}_{match['team2']}"))
+        extra_buttons.append(types.InlineKeyboardButton("?? Составы", callback_data=f"roster_{match['id']}"))
+        extra_buttons.append(types.InlineKeyboardButton("??", callback_data="like_match"))
+
+        if len(extra_buttons) > 2:
+            markup.row(*extra_buttons[:2])
+            markup.row(*extra_buttons[2:])
+        else:
+            markup.row(*extra_buttons)
+
+        icon = "?? LIVE" if match['is_live'] else f"? {match['time']}"
+        bot.send_message(call.message.chat.id,
+                         f"?? **{match['team1']}** vs **{match['team2']}**\n{icon}",
+                         parse_mode="Markdown", reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda call: call.data == 'like_match')
+def handle_like(call):
+    bot.answer_callback_query(call.id, "Вам понравился этот матч! ??")
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('stats_'))
+def show_stats(call):
+    _, t1, t2 = call.data.split('_')
+    text = f"?? **История встреч {t1} vs {t2}:**\n\n• {t1} выиграли: 3 раза\n• {t2} выиграли: 2 раза\n• Последний матч: {t1} (2-1) {t2}"
+    bot.answer_callback_query(call.id)
+    bot.send_message(call.message.chat.id, text, parse_mode="Markdown")
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('roster_'))
+def show_roster(call):
+    match_id = call.data.split('_')[1]
+    url = f"https://api.pandascore.co/matches/{match_id}"
+    headers = {"Authorization": f"Bearer {PANDASCORE_TOKEN}"}
+    bot.send_chat_action(call.message.chat.id, 'typing')
+
+    try:
+        response = requests.get(url, headers=headers, timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            text = "?? **Составы команд:**\n\n"
+            opponents = data.get('opponents', [])
+            if not opponents:
+                text = "?? Составы не объявлены."
+            else:
+                for opp in opponents:
+                    team_name = opp['opponent']['name']
+                    players = opp['opponent'].get('players', [])
+                    if not players and 'expected_roster' in data:
+                        for roster in data['expected_roster']:
+                            if roster['team_id'] == opp['opponent']['id']:
+                                players = roster.get('players', [])
+                                break
+                    if players:
+                        names = [p.get('name') or p.get('nickname') or "???" for p in players]
+                        text += f"?? **{team_name}:** {', '.join(names)}\n\n"
+                    else:
+                        text += f"?? **{team_name}:** (Состав не заявлен)\n\n"
+            bot.send_message(call.message.chat.id, text, parse_mode="Markdown")
+        else:
+            bot.answer_callback_query(call.id, "Ошибка загрузки.")
+    except:
+        bot.answer_callback_query(call.id, "Ошибка.")
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('bet_'))
+def make_bet_handler(call):
+    uid = call.message.chat.id
+    _, match_id, team = call.data.split('_')
+
+    if check_bet_exists(uid, match_id):
+        return bot.answer_callback_query(call.id, "Уже поставлено!", show_alert=True)
+
+    add_bet(uid, match_id, team)
+    bot.edit_message_reply_markup(uid, call.message.message_id, reply_markup=None)
+    bot.send_message(uid, f"? Принято! Вы за **{team}**", parse_mode="Markdown")
+
+@bot.message_handler(func=lambda m: m.text == "?? Профиль")
+def profile(message):
+    user = get_user(message.chat.id)
+    if user:
+        wins = count_user_wins(message.chat.id)
+        rank = get_rank(wins)
+        fav_team = user['favorite_team'] if user['favorite_team'] else "Не выбрана"
+        text = f"?? **Профиль:** {user['name']}\n?? Побед: {wins}\n?? Ранг: **{rank}**\n?? Любимая команда: {fav_team}"
+        bot.send_message(message.chat.id, text, parse_mode="Markdown")
+
+@bot.message_handler(func=lambda m: m.text == "?? Моя команда")
+def set_fav_team(message):
+    msg = bot.send_message(message.chat.id, "Напиши название команды (например: NaVi):")
+    bot.register_next_step_handler(msg, save_fav_team)
+
+def save_fav_team(message):
+    set_favorite_team(message.chat.id, message.text)
+    bot.send_message(message.chat.id, f"Готово! Слежу за **{message.text}**.", parse_mode="Markdown")
+
+@bot.message_handler(func=lambda m: m.text in ["?? Мои пикемы", "?? Мои ставки"])
+def my_bets(message):
+    bets = get_active_bets(message.chat.id)
+    if not bets:
+        bot.send_message(message.chat.id, "Активных прогнозов нет.")
+        return
+
+    for bet in bets:
+        markup = types.InlineKeyboardMarkup()
+        markup.add(types.InlineKeyboardButton("?? Удалить ставку", callback_data=f"delbet_{bet['id']}"))
+        bot.send_message(message.chat.id, f"• Матч #{bet['match_id']}: **{bet['team_name']}**",
+                         parse_mode="Markdown", reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('delbet_'))
+def delete_bet_handler(call):
+    bet_id = call.data.split('_')[1]
+    delete_bet(bet_id, call.message.chat.id)
+    bot.delete_message(call.message.chat.id, call.message.message_id)
+    bot.answer_callback_query(call.id, "Ставка удалена!")
+
+@bot.message_handler(commands=['win'])
+def admin_win(message):
+    if message.from_user.id != ADMIN_ID: return
+    try:
+        winner = message.text.split()[1]
+        with get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT user_id, id FROM bets WHERE team_name = ? AND status = 'active'", (winner,))
+            winners = cursor.fetchall()
+            count = 0
+            for row in winners:
+                uid, bet_id = row
+                cursor.execute("UPDATE bets SET status = 'won' WHERE id = ?", (bet_id,))
+                try:
+                    bot.send_message(uid, f"?? Плюс победа! {winner} выиграли!")
+                except:
+                    pass
+                count += 1
+            conn.commit()
+        bot.reply_to(message, f"Результаты обновлены! Угадали: {count}")
+    except:
+        bot.reply_to(message, "Ошибка. Пиши: /win TeamName")
+
+if __name__ == "__main__":
+    print("?? EsportsPulse v3.0 (Single-File) Запущен...")
+    while True:
+        try:
+            bot.infinity_polling(timeout=10, long_polling_timeout=5)
+        except Exception as e:
+            print(f"Перезапуск: {e}")
+            time.sleep(5)
